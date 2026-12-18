@@ -95,3 +95,7 @@ Notes:
   script when you close the app.
 - Do not touch the keyboard while it types. Anything you type goes into the
   same window and mixes with the code.
+
+---
+
+Built by [G Nandakishore Reddy](https://www.nandakishore.dev) · more projects at [nandakishore.dev](https://www.nandakishore.dev)
