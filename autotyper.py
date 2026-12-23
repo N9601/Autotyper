@@ -5,343 +5,40 @@ the text should go. Or click into the target yourself and press F9. Or let
 Gemini look at the screen and find the box to type in.
 F9 pauses and resumes, Esc stops typing at any time.
 
-Windows only. Standard library only (no pip installs).
+Windows and macOS. Standard library only (no pip installs). Everything that depends on
+the system is in autotyper_windows.py and autotyper_mac.py.
 """
 
 import base64
 import collections
-import ctypes
 import difflib
 import json
 import os
 import queue
 import random
 import re
-import struct
+import sys
 import threading
 import time
 import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
-from ctypes import wintypes
 from tkinter import filedialog, font as tkfont, ttk
 from typing import NamedTuple
 
+from autotyper_keys import *
+
+if sys.platform == "win32":
+    import autotyper_windows as system
+elif sys.platform == "darwin":
+    import autotyper_mac as system
+else:
+    sys.exit("AutoTyper runs on Windows and macOS only.")
+
 APP_NAME = "AutoTyper"
-HOTKEY_VK = 0x78  # F9
-HOTKEY_LABEL = "F9"
+HOTKEY_LABEL = system.HOTKEY_LABEL
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "autotyper_settings.json")
-
-
-# --------------------------------------------------------------------------
-# Win32 plumbing
-# --------------------------------------------------------------------------
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-ULONG_PTR = ctypes.c_size_t
-LRESULT = wintypes.LPARAM
-
-INPUT_MOUSE = 0
-INPUT_KEYBOARD = 1
-MOUSEEVENTF_LEFTDOWN = 0x0002
-MOUSEEVENTF_LEFTUP = 0x0004
-MOUSEEVENTF_RIGHTDOWN = 0x0008
-MOUSEEVENTF_RIGHTUP = 0x0010
-MONITOR_DEFAULTTONEAREST = 2
-SRCCOPY = 0x00CC0020
-CAPTUREBLT = 0x40000000
-HALFTONE = 4
-KEYEVENTF_EXTENDEDKEY = 0x0001
-KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
-MAPVK_VK_TO_VSC = 0
-
-WH_KEYBOARD_LL = 13
-HC_ACTION = 0
-LLKHF_INJECTED = 0x10
-WM_KEYDOWN = 0x0100
-WM_SYSKEYDOWN = 0x0104
-WM_QUIT = 0x0012
-SM_SWAPBUTTON = 23
-SW_RESTORE = 9
-MB_ICONWARNING = 0x30
-CF_UNICODETEXT = 13
-GMEM_MOVEABLE = 0x0002
-
-VK_LBUTTON = 0x01
-VK_RBUTTON = 0x02
-VK_BACK = 0x08
-VK_TAB = 0x09
-VK_RETURN = 0x0D
-VK_SHIFT = 0x10
-VK_CONTROL = 0x11
-VK_MENU = 0x12
-VK_CAPITAL = 0x14
-VK_ESCAPE = 0x1B
-VK_END = 0x23
-VK_HOME = 0x24
-VK_LEFT = 0x25
-VK_UP = 0x26
-VK_RIGHT = 0x27
-VK_DOWN = 0x28
-VK_DELETE = 0x2E
-VK_A = 0x41
-VK_C = 0x43
-VK_V = 0x56
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
-
-# Navigation keys must be flagged "extended", otherwise Windows can treat
-# them as numpad keys (and Shift+Home turns into plain Home with NumLock on).
-EXTENDED_KEYS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
-                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
-
-
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
-                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
-
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
-
-
-class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
-                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
-
-
-class MONITORINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
-                ("dwFlags", wintypes.DWORD)]
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
-                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
-                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
-                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
-                ("biClrImportant", wintypes.DWORD)]
-
-
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-
-user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
-user32.SendInput.restype = wintypes.UINT
-user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
-user32.MapVirtualKeyW.restype = wintypes.UINT
-user32.VkKeyScanW.argtypes = (wintypes.WCHAR,)
-user32.VkKeyScanW.restype = ctypes.c_short
-user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
-user32.GetAsyncKeyState.restype = ctypes.c_short
-user32.GetKeyState.argtypes = (ctypes.c_int,)
-user32.GetKeyState.restype = ctypes.c_short
-user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
-user32.GetCursorPos.restype = wintypes.BOOL
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
-user32.SetForegroundWindow.restype = wintypes.BOOL
-user32.IsWindow.argtypes = (wintypes.HWND,)
-user32.IsWindow.restype = wintypes.BOOL
-user32.IsIconic.argtypes = (wintypes.HWND,)
-user32.IsIconic.restype = wintypes.BOOL
-user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-user32.ShowWindow.restype = wintypes.BOOL
-user32.MessageBeep.argtypes = (wintypes.UINT,)
-user32.MessageBeep.restype = wintypes.BOOL
-user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
-user32.GetWindowTextW.restype = ctypes.c_int
-user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
-user32.GetSystemMetrics.restype = ctypes.c_int
-user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
-user32.SetWindowsHookExW.restype = wintypes.HHOOK
-user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-user32.CallNextHookEx.restype = LRESULT
-user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
-user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
-user32.GetMessageW.restype = wintypes.BOOL
-user32.TranslateMessage.argtypes = (ctypes.POINTER(wintypes.MSG),)
-user32.DispatchMessageW.argtypes = (ctypes.POINTER(wintypes.MSG),)
-user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-user32.PostThreadMessageW.restype = wintypes.BOOL
-user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
-user32.SetCursorPos.restype = wintypes.BOOL
-user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
-user32.MonitorFromWindow.restype = wintypes.HMONITOR
-user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
-user32.MonitorFromPoint.restype = wintypes.HMONITOR
-user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
-user32.GetMonitorInfoW.restype = wintypes.BOOL
-user32.GetDC.argtypes = (wintypes.HWND,)
-user32.GetDC.restype = wintypes.HDC
-user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
-user32.ReleaseDC.restype = ctypes.c_int
-gdi32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
-gdi32.CreateCompatibleDC.restype = wintypes.HDC
-gdi32.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
-gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-gdi32.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
-gdi32.SelectObject.restype = wintypes.HGDIOBJ
-gdi32.SetStretchBltMode.argtypes = (wintypes.HDC, ctypes.c_int)
-gdi32.SetBrushOrgEx.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
-gdi32.StretchBlt.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                             wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD)
-gdi32.StretchBlt.restype = wintypes.BOOL
-gdi32.GetDIBits.argtypes = (wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
-                            ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT)
-gdi32.GetDIBits.restype = ctypes.c_int
-gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
-gdi32.DeleteDC.argtypes = (wintypes.HDC,)
-kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
-kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
-kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
-kernel32.GlobalLock.restype = ctypes.c_void_p
-kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
-kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
-user32.OpenClipboard.argtypes = (wintypes.HWND,)
-user32.OpenClipboard.restype = wintypes.BOOL
-user32.GetClipboardData.argtypes = (wintypes.UINT,)
-user32.GetClipboardData.restype = wintypes.HANDLE
-user32.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE)
-user32.SetClipboardData.restype = wintypes.HANDLE
-user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
-
-
-def _key_event(vk=0, scan=0, flags=0):
-    event = INPUT(type=INPUT_KEYBOARD)
-    event.u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
-    return event
-
-
-def _vk_event(vk, up=False):
-    flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_KEYS else 0
-    if up:
-        flags |= KEYEVENTF_KEYUP
-    return _key_event(vk, user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC), flags)
-
-
-def _unicode_events(ch):
-    # Characters outside the BMP (emoji etc.) go out as a UTF-16 surrogate pair.
-    data = ch.encode("utf-16-le")
-    events = []
-    for i in range(0, len(data), 2):
-        unit = int.from_bytes(data[i:i + 2], "little")
-        events.append(_key_event(0, unit, KEYEVENTF_UNICODE))
-        events.append(_key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
-    return events
-
-
-def _real_key_events(ch):
-    """Physical-style key presses for ch on the current keyboard layout, or None."""
-    if len(ch.encode("utf-16-le")) != 2:
-        return None
-    scan = user32.VkKeyScanW(ch)
-    if scan == -1:
-        return None
-    vk, state = scan & 0xFF, (scan >> 8) & 0xFF
-    if state & ~0x07:
-        return None
-    shift = bool(state & 1)
-    if 0x41 <= vk <= 0x5A and user32.GetKeyState(VK_CAPITAL) & 1:
-        shift = not shift
-    mods = [m for m, on in ((VK_SHIFT, shift), (VK_CONTROL, state & 2), (VK_MENU, state & 4)) if on]
-    return ([_vk_event(m) for m in mods] + [_vk_event(vk), _vk_event(vk, up=True)]
-            + [_vk_event(m, up=True) for m in reversed(mods)])
-
-
-def _mouse_event(flags):
-    event = INPUT(type=INPUT_MOUSE)
-    event.u.mi = MOUSEINPUT(0, 0, 0, flags, 0, 0)
-    return event
-
-
-def _send(events):
-    array = (INPUT * len(events))(*events)
-    if user32.SendInput(len(events), array, ctypes.sizeof(INPUT)) != len(events):
-        raise OSError("Windows blocked the keystrokes. If the target app runs as administrator, "
-                      "run AutoTyper as administrator too.")
-
-
-def _is_down(vk):
-    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
-
-
-def _window_pid(hwnd):
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return pid.value
-
-
-def _window_title(hwnd):
-    buf = ctypes.create_unicode_buffer(200)
-    user32.GetWindowTextW(hwnd, buf, len(buf))
-    return buf.value or "another window"
-
-
-def _open_clipboard(hwnd=None):
-    for _ in range(50):  # another app may be holding it for a moment
-        if user32.OpenClipboard(hwnd):
-            return True
-        time.sleep(0.01)
-    return False
-
-
-def clipboard_text():
-    """The text on the clipboard, or None if it holds something else."""
-    if not _open_clipboard():
-        return None
-    try:
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        address = kernel32.GlobalLock(handle) if handle else None
-        if not address:
-            return None
-        try:
-            return ctypes.wstring_at(address)
-        finally:
-            kernel32.GlobalUnlock(handle)
-    finally:
-        user32.CloseClipboard()
-
-
-def set_clipboard_text(text, hwnd=None):
-    data = text.encode("utf-16-le") + b"\0\0"
-    if not _open_clipboard(hwnd):
-        return
-    try:
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-        address = kernel32.GlobalLock(handle) if handle else None
-        if not address:
-            return
-        ctypes.memmove(address, data, len(data))
-        kernel32.GlobalUnlock(handle)
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
-            kernel32.GlobalFree(handle)
-    finally:
-        user32.CloseClipboard()
 
 
 # --------------------------------------------------------------------------
@@ -719,63 +416,8 @@ def _settle_time(delay):
 
 
 # --------------------------------------------------------------------------
-# Keyboard watcher (F9 to start and pause, Esc to stop) and the typer itself
+# The typer itself
 # --------------------------------------------------------------------------
-
-class KeyboardWatcher(threading.Thread):
-    """Low-level keyboard hook. F9 starts, pauses and resumes typing; a real Esc press stops it.
-
-    Keys we inject ourselves are flagged by Windows and ignored here, which is
-    what lets the typer press Esc in editors without stopping itself.
-    """
-
-    def __init__(self, on_hotkey):
-        super().__init__(daemon=True, name="keyboard-watcher")
-        self.on_hotkey = on_hotkey
-        self.armed = threading.Event()   # set while waiting for a click or typing, not while paused
-        self.escape = threading.Event()  # set when the user presses Esc while armed
-        self.ready = threading.Event()
-        self.ok = False
-        self._hotkey_held = False  # so holding F9 down does not start and then pause
-        self._thread_id = None
-        self._proc = HOOKPROC(self._callback)
-
-    def run(self):
-        self._thread_id = kernel32.GetCurrentThreadId()
-        hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
-        self.ok = bool(hook)
-        self.ready.set()
-        if not hook:
-            return
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-        user32.UnhookWindowsHookEx(hook)
-
-    def _callback(self, n_code, w_param, l_param):
-        try:
-            if n_code == HC_ACTION:
-                kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                if not kb.flags & LLKHF_INJECTED:
-                    down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                    if kb.vkCode == HOTKEY_VK:
-                        if down and not self._hotkey_held:
-                            self.on_hotkey()
-                        self._hotkey_held = down
-                        return 1  # swallow it so the target app never sees F9
-                    if kb.vkCode == VK_ESCAPE and self.armed.is_set():
-                        if down:
-                            self.escape.set()
-                        return 1
-        except Exception:
-            pass
-        return user32.CallNextHookEx(None, n_code, w_param, l_param)
-
-    def stop(self):
-        if self._thread_id:
-            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-
 
 class Stopped(Exception):
     """Typing was cancelled (Esc, Stop button, mouse in the corner, ...)."""
@@ -826,18 +468,18 @@ class Typer:
         if self.watcher is not None and self.watcher.ok:
             if self.watcher.escape.is_set():
                 raise Stopped("Stopped with Esc.")
-        elif time.monotonic() > self._esc_quiet_until and _is_down(VK_ESCAPE):
+        elif time.monotonic() > self._esc_quiet_until and system.is_down(VK_ESCAPE):
             raise Stopped("Stopped with Esc.")
-        pt = wintypes.POINT()
-        if user32.GetCursorPos(ctypes.byref(pt)) and 0 <= pt.x <= 1 and 0 <= pt.y <= 1:
+        mouse = system.cursor_pos()
+        if mouse and 0 <= mouse[0] <= 1 and 0 <= mouse[1] <= 1:
             raise Stopped("Stopped: mouse hit the top-left corner.")
 
     def _focus_thief(self):
         """The window that took focus from the target, or None while the target has it."""
-        fg = user32.GetForegroundWindow()
+        fg = system.foreground_window()
         # Popups from the same app (tooltips, autocomplete) are fine; another app is not.
         if self.target and fg and fg != self.target and (
-                fg == self.own_hwnd or _window_pid(fg) != self.target_pid):
+                fg == self.own_hwnd or system.window_pid(fg) != self.target_pid):
             return fg
         return None
 
@@ -846,8 +488,8 @@ class Typer:
         if can_pause and self._pause.is_set():
             self._hold("Paused.")
         while thief := self._focus_thief():
-            user32.MessageBeep(MB_ICONWARNING)
-            self._hold(f'Paused: focus moved to "{_window_title(thief)}".')
+            system.beep()
+            self._hold(f'Paused: focus moved to "{system.window_title(thief)}".')
 
     def _hold(self, reason):
         """Send nothing until the user resumes with the target window in front."""
@@ -860,7 +502,7 @@ class Typer:
         while True:
             if self.cancel.is_set():
                 raise Stopped(self.stop_reason)
-            if not user32.IsWindow(self.target):
+            if not system.window_exists(self.target):
                 raise Stopped("Stopped: the window being typed into was closed.")
             if self._resume.is_set():
                 self._resume.clear()
@@ -879,16 +521,14 @@ class Typer:
         if self._focus_thief() == self.own_hwnd:
             # Resumed from AutoTyper itself. Give focus back without a click, so the
             # text cursor stays where it was.
-            if user32.IsIconic(self.target):
-                user32.ShowWindow(self.target, SW_RESTORE)
-            user32.SetForegroundWindow(self.target)
+            system.bring_to_front(self.target)
             time.sleep(0.4)
         return not self._focus_thief() and self._modifiers_released()
 
     def _modifiers_released(self, timeout=3):
         """Wait for Shift/Ctrl/Alt/Win to be let go; they would change what we type."""
         deadline = time.monotonic() + timeout
-        while any(_is_down(vk) for vk in (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN)):
+        while any(system.is_down(vk) for vk in (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN)):
             self._check_abort()
             if time.monotonic() > deadline:
                 return False
@@ -897,27 +537,30 @@ class Typer:
 
     def wait_for_click(self):
         """Block until the user clicks somewhere (the click itself places the cursor)."""
-        button = VK_RBUTTON if user32.GetSystemMetrics(SM_SWAPBUTTON) else VK_LBUTTON
+        front = None
         for want_down in (False, True, False):  # release our button, then a full click
-            while _is_down(button) != want_down:
+            while system.click_button_down() != want_down:
                 self._check_abort()
+                if want_down:
+                    front = system.foreground_window()
                 time.sleep(0.01)
+        spot = system.cursor_pos()
         time.sleep(0.3)  # let the click land and the caret settle
+        system.finish_click(front, spot)
 
     def lock_target(self):
         """Remember the window we are typing into; pause if focus leaves it later."""
         if not self._modifiers_released():
-            raise Stopped("Stopped: let go of Shift/Ctrl/Alt before typing starts.")
-        target = user32.GetForegroundWindow()
+            raise Stopped(f"Stopped: let go of {system.MODIFIER_NAMES} before typing starts.")
+        target = system.foreground_window()
         if not target or target == self.own_hwnd:
             raise Stopped("Cancelled: that click landed on AutoTyper itself.")
         self.target = target
-        self.target_pid = _window_pid(target)
+        self.target_pid = system.window_pid(target)
 
     def press(self, vk, *mods, delay=None, can_pause=False):
         self._check(can_pause)
-        _send([_vk_event(m) for m in mods] + [_vk_event(vk), _vk_event(vk, up=True)]
-              + [_vk_event(m, up=True) for m in reversed(mods)])
+        system.press(vk, *mods)
         self.selecting = VK_SHIFT in mods or (vk, mods) == (VK_A, (VK_CONTROL,))
         if vk == VK_ESCAPE:
             self._esc_quiet_until = time.monotonic() + 0.15
@@ -925,8 +568,7 @@ class Typer:
 
     def type_char(self, ch, delay=None, can_pause=False):
         self._check(can_pause)
-        events = _real_key_events(ch) if self.real_keys else None
-        _send(events or _unicode_events(ch))
+        system.type_char(ch, self.real_keys)
         self.selecting = False
         self._sleep(self.delay if delay is None else delay)
 
@@ -997,29 +639,29 @@ class ClipboardReader:
     def copy(self, typer, timeout=1.0):
         """Press Ctrl+C and return the copied text, or None if nothing was copied."""
         typer._check()
-        before = user32.GetClipboardSequenceNumber()
+        before = system.clipboard_sequence()
         if before != self.sequence:
-            text = clipboard_text()
+            text = system.clipboard_text()
             if text != self.copied or self.copied is None:
                 self.saved = text
-        _send([_vk_event(VK_CONTROL), _vk_event(VK_C), _vk_event(VK_C, up=True), _vk_event(VK_CONTROL, up=True)])
+        system.press(VK_C, VK_CONTROL)
         deadline = time.monotonic() + timeout
-        while user32.GetClipboardSequenceNumber() == before:
+        while system.clipboard_sequence() == before:
             if time.monotonic() > deadline:
                 return None
             typer._check_abort()
             time.sleep(0.005)
         time.sleep(0.02)
-        self.copied = clipboard_text()
-        self.sequence = user32.GetClipboardSequenceNumber()
+        self.copied = system.clipboard_text()
+        self.sequence = system.clipboard_sequence()
         return None if self.copied is None else self.copied.replace("\r\n", "\n")
 
     def restore(self):
         # Leave it alone if the user has copied something else since.
-        if self.saved is not None and clipboard_text() == self.copied:
-            set_clipboard_text(self.saved, self.hwnd)
+        if self.saved is not None and system.clipboard_text() == self.copied:
+            system.set_clipboard_text(self.saved, self.hwnd)
             self.copied = self.saved
-            self.sequence = user32.GetClipboardSequenceNumber()
+            self.sequence = system.clipboard_sequence()
 
 
 class Updater:
@@ -1052,7 +694,7 @@ class Updater:
         except Stopped:
             # Do not leave text selected: the next key the user presses would replace it.
             if typer.selecting and not typer._focus_thief():
-                _send([_vk_event(VK_RIGHT), _vk_event(VK_RIGHT, up=True)])
+                system.press(VK_RIGHT)
             raise
         finally:
             typer.typing = False
@@ -1087,8 +729,8 @@ class Updater:
                 pass  # read it all again and carry on from what is really there
         if not self.changed:
             raise Stopped("Stopped, nothing changed: could not move the text cursor reliably in that editor.")
-        raise Stopped("Stopped: the code there still differs from the text here in places. Ctrl+Z there undoes "
-                      "the changes.")
+        raise Stopped("Stopped: the code there still differs from the text here in places. "
+                      f"{system.SHORTCUT}+Z there undoes the changes.")
 
     @staticmethod
     def _summary(doc, edits):
@@ -1244,8 +886,6 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 # An alias Google keeps pointed at the newest Flash model, so it does not break
 # when older versions are shut down.
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
-CAPTURE_MAX_SIDE = 1600
-_QUANTIZE = bytes(v & 0xF8 for v in range(256))
 AFTER_CLICK = {
     "end": "go to the end and type below",
     "replace": "replace what is there",
@@ -1274,65 +914,6 @@ LOCATE_SCHEMA = {
 
 class GeminiError(Exception):
     """Gemini could not be asked, or its answer made no sense."""
-
-
-def _encode_png(width, height, rgb):
-    stride = width * 3
-    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-
-
-def capture_screen(hwnd=None, max_side=CAPTURE_MAX_SIDE):
-    """Screenshot the monitor showing hwnd (or the mouse), scaled down to max_side.
-
-    Returns (png_bytes, (left, top, width, height)) where the rectangle is the
-    monitor's area in screen pixels.
-    """
-    if hwnd:
-        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-    else:
-        pt = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        monitor = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-        raise OSError("Could not read the screen size.")
-    r = info.rcMonitor
-    left, top, width, height = r.left, r.top, r.right - r.left, r.bottom - r.top
-    scale = min(1.0, max_side / max(width, height))
-    w, h = max(1, round(width * scale)), max(1, round(height * scale))
-
-    screen_dc = user32.GetDC(None)
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
-    try:
-        old = gdi32.SelectObject(mem_dc, bitmap)
-        gdi32.SetStretchBltMode(mem_dc, HALFTONE)
-        gdi32.SetBrushOrgEx(mem_dc, 0, 0, None)
-        copied = gdi32.StretchBlt(mem_dc, 0, 0, w, h, screen_dc, left, top, width, height, SRCCOPY | CAPTUREBLT)
-        gdi32.SelectObject(mem_dc, old)  # GetDIBits wants the bitmap deselected
-        if not copied:
-            raise OSError("Could not capture the screen.")
-        header = BITMAPINFOHEADER(biSize=ctypes.sizeof(BITMAPINFOHEADER), biWidth=w, biHeight=-h,
-                                  biPlanes=1, biBitCount=32, biCompression=0)
-        pixels = ctypes.create_string_buffer(w * h * 4)
-        if gdi32.GetDIBits(mem_dc, bitmap, 0, h, pixels, ctypes.byref(header), 0) != h:
-            raise OSError("Could not read the screenshot pixels.")
-    finally:
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(None, screen_dc)
-
-    bgra = pixels.raw
-    rgb = bytearray(w * h * 3)
-    rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
-    # Dropping the 3 lowest bits of each color looks the same but compresses about 2.5x smaller.
-    return _encode_png(w, h, bytes(rgb.translate(_QUANTIZE))), (left, top, width, height)
 
 
 def build_locate_request(png, hint):
@@ -1411,16 +992,6 @@ def ask_gemini_where(png, hint, api_key, model=DEFAULT_GEMINI_MODEL, timeout=90)
     return parse_locate_response(data)
 
 
-def click_at(x, y):
-    user32.SetCursorPos(x, y)
-    time.sleep(0.05)
-    # SendInput presses physical buttons; with buttons swapped, a normal click is the physical right one.
-    if user32.GetSystemMetrics(SM_SWAPBUTTON):
-        _send([_mouse_event(MOUSEEVENTF_RIGHTDOWN), _mouse_event(MOUSEEVENTF_RIGHTUP)])
-    else:
-        _send([_mouse_event(MOUSEEVENTF_LEFTDOWN), _mouse_event(MOUSEEVENTF_LEFTUP)])
-
-
 # --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
@@ -1432,7 +1003,7 @@ MODE_HINTS = {
             "clears anything right of the cursor.",
     "plain": "Types every character exactly as it is. For Notepad, chat boxes, plain text fields, "
              "terminals, or editors with auto-indent turned off.",
-    "paste": "Copies the text and presses Ctrl+V once. Fastest and exact, but does nothing "
+    "paste": f"Copies the text and presses {system.SHORTCUT}+V once. Fastest and exact, but does nothing "
              "where pasting is blocked.",
 }
 
@@ -1482,7 +1053,7 @@ class App(tk.Tk):
         self.worker = None
         self.typer = None
         self.percent = 0
-        self.watcher = KeyboardWatcher(lambda: self.events.put(("hotkey",)))
+        self.watcher = system.KeyboardWatcher(lambda: self.events.put(("hotkey",)))
         self.watcher.start()
         self.watcher.ready.wait(2)
 
@@ -1519,14 +1090,17 @@ class App(tk.Tk):
         self.minsize(int(self.winfo_reqwidth() * 0.85), int(self.winfo_reqheight() * 0.7))
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        system.integrate(self, self._on_close)
+        if not self.watcher.ok and system.permission_problem():
+            self.after(1000, self._await_permission)
         self.after(60, self._poll)
 
     # ---- layout ----------------------------------------------------------
 
     def _build(self):
         style = ttk.Style(self)
-        style.configure("Go.TButton", font=("Segoe UI Semibold", 10), padding=(14, 6))
-        style.configure("Hint.TLabel", foreground="#5f6368")
+        style.configure("Go.TButton", font=system.UI_FONT_BOLD, padding=(14, 6))
+        style.configure("Hint.TLabel", foreground=system.HINT_COLOR)
 
         outer = ttk.Frame(self, padding=12)
         outer.pack(fill="both", expand=True)
@@ -1602,7 +1176,7 @@ class App(tk.Tk):
 
         top = ttk.Frame(outer)
         top.pack(fill="x")
-        ttk.Label(top, text="Text to type", font=("Segoe UI Semibold", 10)).pack(side="left")
+        ttk.Label(top, text="Text to type", font=system.UI_FONT_BOLD).pack(side="left")
         self.count_label = ttk.Label(top, style="Hint.TLabel")
         self.count_label.pack(side="left", padx=10)
         ttk.Button(top, text="Clear", command=self._clear).pack(side="right")
@@ -1610,7 +1184,7 @@ class App(tk.Tk):
 
         box = ttk.Frame(outer)
         box.pack(fill="both", expand=True, pady=(6, 10))
-        mono = tkfont.Font(family="Consolas", size=10)
+        mono = tkfont.Font(family=system.MONO_FONT[0], size=system.MONO_FONT[1])
         self.editor = tk.Text(box, wrap="none", undo=True, font=mono, relief="solid", borderwidth=1,
                               tabs=(mono.measure(" " * 4),), padx=6, pady=4, width=84, height=11)
         ys = ttk.Scrollbar(box, orient="vertical", command=self.editor.yview)
@@ -1627,7 +1201,8 @@ class App(tk.Tk):
 
         radios = ttk.Frame(target)
         radios.pack(fill="x")
-        for value, label in (("code", "Code editor"), ("plain", "Plain text box"), ("paste", "Paste (Ctrl+V)")):
+        for value, label in (("code", "Code editor"), ("plain", "Plain text box"),
+                             ("paste", f"Paste ({system.SHORTCUT}+V)")):
             ttk.Radiobutton(radios, text=label, value=value, variable=self.mode,
                             command=self._refresh).pack(side="left", padx=(0, 16))
         self.hint = ttk.Label(target, style="Hint.TLabel", wraplength=640, justify="left")
@@ -1655,16 +1230,20 @@ class App(tk.Tk):
 
     # ---- helpers ---------------------------------------------------------
 
-    def _hwnd(self):
-        try:
-            return int(self.wm_frame(), 16)
-        except (tk.TclError, ValueError):
-            return None
+    def _await_permission(self):
+        """Say so once the user has allowed AutoTyper to type (macOS)."""
+        if self.watcher.ok:
+            self._set_status(self._ready_message())
+        else:
+            self.after(1000, self._await_permission)
 
     def _ready_message(self):
         if self.watcher.ok:
             return (f"Ready. Pick a spot, or click into any window and press {HOTKEY_LABEL}. "
                     f"While typing, {HOTKEY_LABEL} pauses and Esc stops.")
+        problem = system.permission_problem()
+        if problem:
+            return problem
         return ("Ready. (The F9 hotkey and Esc-to-stop could not be set up, so stop by moving "
                 "the mouse to the top-left corner of the screen.)")
 
@@ -1763,9 +1342,14 @@ class App(tk.Tk):
         if not text.strip():
             self._set_status("Nothing to type yet. Paste something into the box first.")
             return
-        own = self._hwnd()
+        problem = system.permission_problem(capture=how == "gemini")
+        if problem:
+            self._set_status(problem)
+            return
+        system.read_keyboard_layout()
+        own = system.own_window(self)
         if how == "hotkey":
-            fg = user32.GetForegroundWindow()
+            fg = system.foreground_window()
             if not fg or fg == own:
                 self._set_status(f"Click into the window you want to type in, then press {HOTKEY_LABEL}.")
                 return
@@ -1780,9 +1364,7 @@ class App(tk.Tk):
 
         options = self._typing_options()
         if options["mode"] == "paste":
-            self.clipboard_clear()
-            self.clipboard_append(text)
-            self.update_idletasks()
+            system.copy_for_paste(self, text)
 
         options["human"] = self._human_style()
         update = self.update_only.get() and options["mode"] != "paste"
@@ -1798,7 +1380,7 @@ class App(tk.Tk):
         self.stop_button.configure(state="normal")
         self.progress.configure(value=0)
         if how != "hotkey":
-            self.iconify()
+            system.minimize(self)
         self.worker = threading.Thread(target=self._work, args=(self.typer, text, options, how, gemini, update),
                                        daemon=True)
         self.worker.start()
@@ -1827,7 +1409,8 @@ class App(tk.Tk):
         self.resume_button.configure(state="normal" if reason else "disabled")
         if reason:
             self.title(f"Paused at {self.percent}% - {APP_NAME}")
-            self._set_status(f'{reason} To carry on, go back to "{_window_title(self.typer.target)}" without moving '
+            title = system.window_title(self.typer.target)
+            self._set_status(f'{reason} To carry on, go back to "{title}" without moving '
                              f"its text cursor and press {HOTKEY_LABEL}, or press Resume here. Stop gives up.")
         else:
             self.title(f"{self.percent}% - {APP_NAME}")
@@ -1873,7 +1456,7 @@ class App(tk.Tk):
         """
         time.sleep(0.6)  # let AutoTyper finish minimizing so it is not in the screenshot
         typer._check_abort()
-        png, monitor = capture_screen(user32.GetForegroundWindow())
+        png, monitor = system.capture_screen(system.foreground_window())
         self.events.put(("notice", f"Asking Gemini where to type ({gemini['model']})...  Esc cancels", monitor))
         spot = ask_gemini_where(png, gemini["hint"], gemini["key"], gemini["model"])
         typer._check_abort()
@@ -1885,13 +1468,12 @@ class App(tk.Tk):
             typer._check_abort()
             time.sleep(0.03)
         time.sleep(0.2)  # let the outline vanish before clicking under it
-        click_at((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+        system.click_at((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
         time.sleep(0.35)
         return gemini["after"] == "end" and spot["has_text"]
 
     # ---- on-screen overlays (main thread only) ----------------------------
 
-    OVERLAY_KEY = "#ff00fe"  # painted pixels in this color are see-through
     OVERLAY_RED = "#d93025"
 
     def _overlay_window(self):
@@ -1899,18 +1481,18 @@ class App(tk.Tk):
         win.withdraw()  # shown once it is sized and placed
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg=self.OVERLAY_KEY)
-        win.attributes("-transparentcolor", self.OVERLAY_KEY)
+        system.make_see_through(win)
         return win
 
     def _show_notice(self, text, monitor):
         self._hide_overlays()
+        system.show_overlays()
         left, top, width, _ = monitor
         win = tk.Toplevel(self)
         win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        tk.Label(win, text=text, bg="#202124", fg="white", font=("Segoe UI", 10), padx=16, pady=8).pack()
+        tk.Label(win, text=text, bg="#202124", fg="white", font=system.UI_FONT, padx=16, pady=8).pack()
         win.update_idletasks()
         win.geometry(f"+{left + (width - win.winfo_reqwidth()) // 2}+{top + 24}")
         win.deiconify()
@@ -1919,13 +1501,14 @@ class App(tk.Tk):
     def _show_target(self, box, monitor, label, ask):
         """Outline the box Gemini picked, with a bar to confirm or cancel."""
         self._hide_overlays()
+        system.show_overlays()
         x1, y1, x2, y2 = box
         mon_left, mon_top, mon_width, _ = monitor
         win = self._overlay_window()
         bar = tk.Frame(win, bg=self.OVERLAY_RED)
         message = f"Gemini found: {label}." + ("  Type here?" if ask else "  Typing in a moment, Esc cancels.")
         tk.Label(bar, text=message, bg=self.OVERLAY_RED, fg="white",
-                 font=("Segoe UI Semibold", 10)).pack(side="left", padx=8, pady=4)
+                 font=system.UI_FONT_BOLD).pack(side="left", padx=8, pady=4)
         if ask:
             ttk.Button(bar, text="Cancel (Esc)", command=lambda: self._answer_target(False)).pack(
                 side="right", padx=(4, 6), pady=4)
@@ -1941,7 +1524,7 @@ class App(tk.Tk):
         ox = max(mon_left, min(x1, mon_left + mon_width - width))
         oy = y1 - bar_h if y1 - bar_h >= mon_top else y1
         win.geometry(f"{width}x{y2 - oy}+{ox}+{oy}")
-        canvas = tk.Canvas(win, bg=self.OVERLAY_KEY, highlightthickness=0)
+        canvas = tk.Canvas(win, bg=system.CLEAR_COLOR, highlightthickness=0)
         canvas.place(x=0, y=0, relwidth=1, relheight=1)
         canvas.create_rectangle(x1 - ox + 2, y1 - oy + 2, x2 - ox - 2, y2 - oy - 2, outline=self.OVERLAY_RED, width=4)
         bar.place(x=0, y=0, width=width, height=bar_h)
@@ -2003,7 +1586,7 @@ class App(tk.Tk):
                     self.resume_button.configure(state="disabled")
                     self._set_status(f"{outcome} {self._ready_message()}")
                     if restore:
-                        self.deiconify()
+                        system.restore(self)
         except queue.Empty:
             pass
         self.after(60, self._poll)
@@ -2023,10 +1606,7 @@ class App(tk.Tk):
 
 
 def main():
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
-    except (AttributeError, OSError):
-        pass
+    system.setup()
     App().mainloop()
 
 

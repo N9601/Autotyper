@@ -2,14 +2,20 @@
 
 Types text into any window as real keystrokes, with the spacing and
 indentation exactly as you wrote it.
-Windows only. Python 3 standard library only, nothing to install.
+Works on Windows and macOS. Python 3 standard library only, nothing to install.
 
 ## Run it
 
-Double-click `AutoTyper.bat`, or:
+**Windows:** double-click `AutoTyper.bat`, or:
 
 ```
 python autotyper.py
+```
+
+**macOS:** see [On a Mac](#on-a-mac) for the one-time setup, then:
+
+```
+python3 autotyper.py
 ```
 
 ## Use it
@@ -34,6 +40,36 @@ or press **Resume** in AutoTyper.
 **To stop:** press **Esc**, or slam the mouse into the top-left corner of the
 screen. While paused, Esc works normally in your other apps, so use the
 **Stop** button instead.
+
+## On a Mac
+
+Needs macOS 11 or newer and Python 3.10 or newer from
+[python.org](https://www.python.org/downloads/). The Python that comes with
+Apple's developer tools is too old. With Homebrew, also install `python-tk`.
+
+1. Run `python3 autotyper.py` in Terminal, or double-click `AutoTyper.command`.
+2. macOS asks to let Terminal control your computer. Open **System Settings >
+   Privacy & Security > Accessibility** and turn on **Terminal** (or whichever
+   app you started AutoTyper from). Until then macOS drops the keystrokes.
+3. Only for **Find with Gemini**: turn on the same app under **Screen
+   Recording**, then quit Terminal and AutoTyper and open them again.
+
+What is different from Windows:
+
+- The hotkey is **Fn+F9**, because F9 alone is a media key on most Macs.
+- Where this page says Ctrl+A, C, V or Z, AutoTyper uses **Cmd**. Home and End
+  become Cmd+arrow keys, since they only scroll in most Mac apps.
+- AutoTyper hides itself instead of minimizing. Click its Dock icon to get it back.
+- Switching apps pauses typing, the same as on Windows. Go back with Cmd+Tab.
+- If the top-left corner of your screen is a Hot Corner, stopping with the mouse
+  also triggers that.
+- Apps like Notes and TextEdit can change what is typed (smart quotes,
+  autocorrect, a period after two spaces). Turn that off in System Settings >
+  Keyboard, or use Paste mode there.
+- If macOS asks whether AutoTyper may paste from other apps, allow it. The
+  compare mode reads the code there through the clipboard.
+
+macOS support is new. If something does not work, please open an issue.
 
 ## Modes
 
@@ -136,13 +172,22 @@ Notes:
 - HTML in VS Code-style editors can auto-complete closing tags when you type
   `</`. Use Paste mode for HTML if that happens.
 - Editors in Vim mode are not supported.
-- If the target app runs as administrator, Windows blocks the keystrokes.
-  Run AutoTyper as administrator too.
+- On Windows, if the target app runs as administrator, the keystrokes are
+  blocked. Run AutoTyper as administrator too.
 - Your text and settings are saved to `autotyper_settings.json` next to the
   script when you close the app.
 - Do not touch the keyboard while it types. Anything you type goes into the
   same window and mixes with the code. Press F9 to pause first, and put the text
   cursor back where it was before you resume.
+
+## Files
+
+| File | What it holds |
+| --- | --- |
+| `autotyper.py` | The window, the typing plans, compare mode and Gemini. Same on every system. |
+| `autotyper_windows.py` | Keystrokes, clicks, clipboard and screenshots on Windows. |
+| `autotyper_mac.py` | The same functions for macOS. |
+| `autotyper_keys.py` | Key names both of them use. |
 
 ---
 

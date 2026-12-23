@@ -1,0 +1,2 @@
+# The Mac launcher only runs with Mac line endings
+*.command text eol=lf
