@@ -25,9 +25,15 @@ current cursor.
 
 Or let Gemini find the spot: press **Find with Gemini & type** (see below).
 
-**To stop:** press **Esc**, slam the mouse into the top-left corner of the
-screen, or click any other window. AutoTyper also stops if a different app
-takes focus while it is typing, so keystrokes never land somewhere else.
+**To pause:** press **F9** while it types, and **F9** again to carry on from
+the same character. AutoTyper also pauses by itself if you click another window
+or a different app takes focus, so keystrokes never land somewhere else. Go
+back to the window (Alt+Tab keeps the text cursor in place) and press **F9**,
+or press **Resume** in AutoTyper.
+
+**To stop:** press **Esc**, or slam the mouse into the top-left corner of the
+screen. While paused, Esc works normally in your other apps, so use the
+**Stop** button instead.
 
 ## Modes
 
@@ -48,6 +54,47 @@ Options:
   still go through the normal way.
 - **Delay per key**: 12 ms is a good default. Slow it down if a site drops
   characters or lags.
+
+## Change only what differs
+
+Tick **Compare with the code already there and change only what differs** when
+the editor already has an older version of your code. Start it the usual way
+(pick a spot, F9 or Gemini) with the text cursor anywhere in that code.
+
+1. It copies the code in the editor (Ctrl+A, Ctrl+C) and compares it with the
+   text in the box.
+2. It goes to each difference and edits only that: a changed line only gets its
+   changed part retyped, new lines are added and extra lines removed. Matching
+   lines are not touched.
+3. It reads the code back at the end and tells you what changed and whether it
+   matches.
+
+It checks where the text cursor is before every edit, and stops without changing
+anything if it cannot tell, if the site blocks copying, or if the text there has
+almost nothing in common with yours. Blank lines at the end of the file are
+ignored, and so are spaces at the ends of lines in Code editor mode.
+
+- The box should hold the whole file, not just the new part. Anything in the
+  editor that is not in the box gets removed.
+- Works in browser editors (Monaco, CodeMirror, Ace) and plain text boxes. IDLE
+  is not supported, and it is not for terminals, where Ctrl+C stops the program.
+- Text on your clipboard is put back afterwards. Images and formatting are not.
+- With Gemini, the "then" choice is ignored in this mode.
+
+## Type like a human
+
+Tick **Type like a human** for demos and screen recordings where the text should
+look typed by hand. It works in Code editor and Plain text box modes.
+
+- **Words per minute** sets the overall speed. The rhythm is uneven, with short
+  pauses between sentences, words and lines.
+- **Typos** go from none to lots: a wrong neighbouring key, swapped letters, a
+  doubled letter or a missed one. It notices after a few letters, backspaces and
+  retypes, so the finished text is always exactly what you wrote.
+- Typos only happen inside plain words, never in brackets, quotes, numbers or
+  indentation, so code editors stay in step.
+- In Code editor mode, **Delay per key** still sets the speed of the cleanup keys
+  (undoing auto-indent and auto-closed brackets).
 
 ## Find where to type with Gemini
 
@@ -94,7 +141,8 @@ Notes:
 - Your text and settings are saved to `autotyper_settings.json` next to the
   script when you close the app.
 - Do not touch the keyboard while it types. Anything you type goes into the
-  same window and mixes with the code.
+  same window and mixes with the code. Press F9 to pause first, and put the text
+  cursor back where it was before you resume.
 
 ---
 
