@@ -29,6 +29,7 @@ UI_FONT_BOLD = ("Helvetica Neue", 13, "bold")
 MONO_FONT = ("Menlo", 12)
 HINT_COLOR = "#808080"  # readable in both light and dark mode
 CLEAR_COLOR = "systemTransparent"  # see-through in overlays
+JOIN_SPACES = True  # macOS turns two spaces typed one by one into a period; see split_text()
 
 
 # --------------------------------------------------------------------------
@@ -179,6 +180,7 @@ FLAG_FN = 0x800000
 CODE_LEFT, CODE_RIGHT, CODE_DOWN, CODE_UP = 123, 124, 125, 126
 CODE_DELETE_FORWARD = 117
 CODE_SHIFT, CODE_OPTION = 56, 58
+ENTER_CODES = (36, 76)  # the main one and the one on the number pad
 KEY_CODES = {
     VK_BACK: 51, VK_TAB: 48, VK_RETURN: 36, VK_ESCAPE: 53, VK_DELETE: CODE_DELETE_FORWARD, VK_F9: 101,
     VK_LEFT: CODE_LEFT, VK_RIGHT: CODE_RIGHT, VK_DOWN: CODE_DOWN, VK_UP: CODE_UP,
@@ -252,7 +254,28 @@ def press(vk, *mods):
     _post_key(code, False, flags)
 
 
+def split_text(text):
+    """The parts of a text to type one after the other: single characters, but runs of spaces whole.
+
+    By default macOS replaces two spaces typed in a row with a period and a space. Spaces
+    that arrive together are left alone.
+    """
+    parts, i = [], 0
+    while i < len(text):
+        spaces = len(text) - i - len(text[i:].lstrip(" "))
+        # One event holds about 20 characters. Never leave a single space for the next one.
+        size = max(1, spaces if spaces <= 17 else 16)
+        parts.append(text[i:i + size])
+        i += size
+    return parts
+
+
 def type_char(ch, real_keys=False):
+    """Type a character, or a run of spaces."""
+    if real_keys and len(ch) > 1:
+        for one in ch:
+            type_char(one, True)
+        return
     if real_keys and ch in _characters:
         code, flags = _characters[ch]
         held = [(c, f) for c, f in ((CODE_SHIFT, FLAG_SHIFT), (CODE_OPTION, FLAG_OPTION)) if flags & f]
@@ -462,6 +485,8 @@ class KeyboardWatcher(threading.Thread):
         self.ready = threading.Event()
         self.ok = False
         self._hotkey_held = False  # so holding F9 down does not start and then pause
+        self.on_enter = None       # called instead of passing Enter on, while it is set
+        self._enter_held = False
         self._stopping = threading.Event()
         self._tap = None
         self._loop = None
@@ -503,6 +528,11 @@ class KeyboardWatcher(threading.Thread):
                         self.on_hotkey()
                     self._hotkey_held = down
                     return None  # swallow it so the target app never sees F9
+                if code in ENTER_CODES and (self.on_enter or self._enter_held):
+                    if down and not self._enter_held:
+                        self.on_enter()
+                    self._enter_held = down
+                    return None
                 if code == KEY_CODES[VK_ESCAPE] and self.armed.is_set():
                     if down:
                         self.escape.set()
@@ -518,14 +548,14 @@ class KeyboardWatcher(threading.Thread):
 
 
 # --------------------------------------------------------------------------
-# Screenshots
+# Windows on the screen, and screenshots
 # --------------------------------------------------------------------------
 
-def _front_window_center(pid):
-    """The middle of an app's front window, or None if it has none on screen."""
-    windows = cg.CGWindowListCopyWindowInfo(1 | 16, 0)  # on screen, without the desktop; front to back
+def _windows():
+    """(process id, layer, CGRect) of everything on screen, front to back. Normal windows are on layer 0."""
+    windows, found = cg.CGWindowListCopyWindowInfo(1 | 16, 0), []  # on screen, without the desktop
     if not windows:
-        return None
+        return found
 
     def number(info, key):
         value, out = cf.CFDictionaryGetValue(info, _constant(cg, key)), c_int64(0)
@@ -536,13 +566,23 @@ def _front_window_center(pid):
     try:
         for i in range(cf.CFArrayGetCount(windows)):
             info = cf.CFArrayGetValueAtIndex(windows, i)
-            if number(info, "kCGWindowOwnerPID") == pid and number(info, "kCGWindowLayer") == 0:
-                bounds, r = cf.CFDictionaryGetValue(info, _constant(cg, "kCGWindowBounds")), CGRect()
-                if bounds and cg.CGRectMakeWithDictionaryRepresentation(bounds, byref(r)):
-                    return r.x + r.width / 2, r.y + r.height / 2
+            bounds, r = cf.CFDictionaryGetValue(info, _constant(cg, "kCGWindowBounds")), CGRect()
+            if bounds and cg.CGRectMakeWithDictionaryRepresentation(bounds, byref(r)):
+                found.append((number(info, "kCGWindowOwnerPID"), number(info, "kCGWindowLayer"), r))
     finally:
         cf.CFRelease(windows)
-    return None
+    return found
+
+
+def _front_window_center(pid):
+    """The middle of an app's front window, or None if it has none on screen."""
+    return next(((r.x + r.width / 2, r.y + r.height / 2) for owner, layer, r in _windows()
+                 if owner == pid and layer == 0), None)
+
+
+def _app_behind():
+    """The app whose window is right behind AutoTyper's, or None."""
+    return next((owner for owner, layer, _r in _windows() if layer == 0 and owner != os.getpid()), None)
 
 
 def _display_at(point):
@@ -621,11 +661,18 @@ def own_window(root):
 
 
 def minimize(root):
-    # Hiding the app, unlike minimizing its window, gives focus back to the app used before.
-    # The user's click then lands in the editor instead of only bringing its app forward.
+    # Put the app behind in front, so the user's click lands in the editor instead of only
+    # bringing its app forward. Hiding alone can hand the focus to Finder instead.
+    behind = _app_behind()
+
+    def focus_behind():
+        if behind and foreground_window() != behind:
+            bring_to_front(behind)
     root.withdraw()
     root.update_idletasks()
+    focus_behind()
     _msg(_app(), "hide:", None, restype=None, argtypes=(c_void_p,))
+    root.after(150, focus_behind)
 
 
 def restore(root):
@@ -637,6 +684,13 @@ def restore(root):
 def show_overlays():
     """Overlays cannot show while the app is hidden. The main window stays withdrawn."""
     _msg(_app(), "unhideWithoutActivation", restype=None)
+
+
+def close_overlay(win):
+    # Destroyed right away, a window can stay on screen as an empty box.
+    win.withdraw()
+    win.update_idletasks()
+    win.destroy()
 
 
 def make_see_through(win):

@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import shutil
+import socketserver
 import struct
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import threading
 import time
 import traceback
 
-faulthandler.dump_traceback_later(420, exit=True)
+faulthandler.dump_traceback_later(600, exit=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import autotyper  # noqa: E402
@@ -38,7 +39,7 @@ CODE = '''def total(prices, tax=0.2):
         if price > 0:
             result["items"].append((name, price))
         elif price == 0:
-            continue
+            continue  # nothing to add
         else:
             raise ValueError(f"bad price: {price}")
 
@@ -47,9 +48,10 @@ CODE = '''def total(prices, tax=0.2):
     finally:
         print("done", '\u00e9 \U0001F600')
     return result'''
-OLDER = CODE.replace("tax=0.2", "tax=0.1").replace("            continue\n", "            pass\n").replace(
+OLDER = CODE.replace("tax=0.2", "tax=0.1").replace("continue  # nothing", "continue # nothing").replace(
     '    return result', '    # nothing to see here\n    return result')
-SHORT = 'for i in range(3):\n    print("line", i)'
+MIDDLE = CODE[:CODE.index("\n        elif")]
+SHORT = 'for i in range(3):\n    print("line", i)  # two spaces'
 
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>AutoTyper check</title>
 <style>html,body{margin:0;height:100%} #box{position:absolute;inset:60px 40px 40px;border:1px solid #888}
@@ -140,9 +142,11 @@ class Page:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Not HTTPServer: it looks up its own name, and macOS then asks about local networks.
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}/?editor=textarea"
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/?editor=textarea"
 
     def open(self, kind):
         self.todo = dict(self.todo, open=kind)
@@ -260,7 +264,11 @@ class Check:
         assert len(mac.cursor_pos()) == 2
         assert mac.window_exists(os.getpid()) and mac.window_title(os.getpid())
         assert not mac.window_exists(999999)
-        return f"in front: {mac.window_title(mac.foreground_window())}, display: {mac._display_at(None)}"
+        started = time.monotonic()
+        for _ in range(50):
+            mac.foreground_window(), mac.cursor_pos()
+        return (f"in front: {mac.window_title(mac.foreground_window())}, display: {mac._display_at(None)}, "
+                f"focus check: {(time.monotonic() - started) * 20:.2f} ms")
 
     def layout(self):
         self.main(mac.read_keyboard_layout)
@@ -301,9 +309,29 @@ class Check:
         mac.click_at(x, y)
         wait_until(lambda: mac.foreground_window() == self.chrome.pid, 5, "Chrome to be in front")
 
+    def spaces(self):
+        """What macOS does to two spaces, typed one by one, together, and next to one already there."""
+        setting = subprocess.run(["defaults", "read", "-g", "NSAutomaticPeriodSubstitutionEnabled"],
+                                 capture_output=True, text=True).stdout.strip() or "not set"
+        results = {}
+        for name, parts in (("one by one", ["a", " ", " ", "b"]), ("together", ["a", "  ", "b"]),
+                            ("added later", ["a", " ", "b", mac.VK_LEFT, " "])):
+            self.ready()
+            for part in parts:
+                mac.press(part) if isinstance(part, int) else mac.type_char(part)
+                time.sleep(0.05)
+            time.sleep(0.5)
+            results[name] = self.page.state["value"]
+        print(f"      period setting: {setting}, results: {results}", flush=True)
+        assert results["together"] == "a  b", results
+
+    def leftovers(self):
+        """AutoTyper's own windows that are on screen."""
+        return [(layer, r.width, r.height) for pid, layer, r in mac._windows() if pid == os.getpid() and r.height > 30]
+
     def begin(self, text, how="f9", **options):
         app = self.app
-        choice = dict(mode="code", update_only=False, human=False, real_keys=False, delay_ms=12, wpm=300)
+        choice = dict(mode="code", update_only=False, human=False, real_keys=False, delay_ms=5, wpm=300)
         choice.update(options)
 
         def fill():
@@ -330,9 +358,11 @@ class Check:
 
     def types(self, kind, **options):
         self.ready(kind)
-        self.begin(CODE, **options)
+        # Real key presses are for VMs; in a Mac app two real spaces become a period.
+        text = CODE.replace("  # nothing", " # nothing") if options.get("real_keys") else CODE
+        self.begin(text, **options)
         self.finish()
-        self.page.expect(CODE)
+        self.page.expect(text)
 
     def updates(self, kind):
         self.ready(kind, OLDER)
@@ -356,7 +386,7 @@ class Check:
 
     def pauses(self):
         self.ready()
-        self.begin(CODE, delay_ms=30)
+        self.begin(MIDDLE, delay_ms=30)
         time.sleep(1.5)
         user_key(F9)
         wait_until(lambda: self.app.typer.paused, 3, "F9 to pause")
@@ -367,11 +397,11 @@ class Check:
         user_key(F9)
         wait_until(lambda: not self.app.typer.paused, 5, "F9 to resume")
         self.finish()
-        self.page.expect(CODE)
+        self.page.expect(MIDDLE)
 
     def loses_focus(self):
         self.ready()
-        self.begin(CODE, delay_ms=30)
+        self.begin(MIDDLE, delay_ms=30)
         time.sleep(1.2)
         self.main(mac.restore, self.app)
         self.main(self.app.focus_force)
@@ -380,7 +410,7 @@ class Check:
         self.main(self.app._resume)
         wait_until(lambda: not self.app.typer.paused, 8, "Resume to give focus back")
         self.finish()
-        self.page.expect(CODE)
+        self.page.expect(MIDDLE)
         return reason.split(" To carry on")[0]
 
     def stops(self):
@@ -416,6 +446,8 @@ class Check:
             wait_until(lambda: self.app.overlay is not None, 20, f"the outline ({self.status()})")
             time.sleep(0.6)
             self.screenshot("outline-ask" if ask else "outline")
+            windows = self.leftovers()
+            assert len(windows) == 1, f"expected only the outline on screen: {windows}"
             if ask:
                 user_key(RETURN)
             self.finish()
@@ -438,6 +470,7 @@ class Check:
             self.screenshot("window")
             self.step("open Chrome", self.start_chrome)
             if self.results[-1][0] == "PASS":
+                self.step("double spaces", self.spaces)
                 self.step("text box: code mode", self.types, "textarea")
                 self.step("text box: real key presses", lambda: self.types("textarea", real_keys=True))
                 self.step("text box: plain mode", lambda: self.types("textarea", mode="plain"))

@@ -64,8 +64,8 @@ What is different from Windows:
 - If the top-left corner of your screen is a Hot Corner, stopping with the mouse
   also triggers that.
 - Apps like Notes and TextEdit can change what is typed (smart quotes,
-  autocorrect, a period after two spaces). Turn that off in System Settings >
-  Keyboard, or use Paste mode there.
+  autocorrect). Turn that off in System Settings > Keyboard, or use Paste mode
+  there. With **Send real key presses**, also turn off the period after two spaces.
 - If macOS asks whether AutoTyper may paste from other apps, allow it. The
   compare mode reads the code there through the clipboard.
 

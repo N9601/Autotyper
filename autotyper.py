@@ -166,6 +166,12 @@ class HumanStyle:
                     steps.append(self._wait(0.25, 0.8))
                 elif prev and self.rng.random() < 0.04:
                     steps.append(self._wait(0.3, 1.1))
+            spaces = len(s) - i - len(s[i:].lstrip(" ")) if system.JOIN_SPACES else 0
+            if spaces > 1:
+                steps.append(_text(s[i:i + spaces], delay=self._delay(" ", prev), can_pause=True))
+                prev = " "
+                i += spaces
+                continue
             typed = slips.pop(i, "")
             right = len(os.path.commonprefix([typed, s[i:]]))  # letters that can stay
             if len(typed) > right:
@@ -601,12 +607,13 @@ class Typer:
         for step in plan:
             timing = dict(delay=step.delay, can_pause=step.can_pause)
             if step.kind == "text":
-                for ch in step.value:
-                    if ch == "\t":
+                for part in system.split_text(step.value):
+                    if part == "\t":
                         self.press(VK_TAB, **timing)
                     else:
-                        self.type_char(ch, **timing)
-                    tick()
+                        self.type_char(part, **timing)
+                    for _ in part:
+                        tick()
             elif step.kind == "key":
                 for _ in range(step.count):
                     self.press(step.value, *step.mods, **timing)
@@ -1516,6 +1523,8 @@ class App(tk.Tk):
                 side="right", pady=4)
             win.bind("<Return>", lambda _e: self._answer_target(True))
             win.bind("<KP_Enter>", lambda _e: self._answer_target(True))
+            # On a Mac this window cannot get the keyboard, so the watcher passes Enter on.
+            self.watcher.on_enter = lambda: self.events.put(("answer", True))
         win.update_idletasks()
 
         # Put the bar above the box when there is room, otherwise inside its top edge.
@@ -1551,9 +1560,10 @@ class App(tk.Tk):
         if self._overlay_job:
             self.after_cancel(self._overlay_job)
             self._overlay_job = None
+        self.watcher.on_enter = None
         for win in (self.overlay, self.notice):
             if win is not None:
-                win.destroy()
+                system.close_overlay(win)
         self.overlay = self.notice = None
 
     def _poll(self):
@@ -1571,6 +1581,8 @@ class App(tk.Tk):
                     self._show_notice(event[1], event[2])
                 elif kind == "confirm":
                     self._show_target(*event[1:])
+                elif kind == "answer":
+                    self._answer_target(event[1])
                 elif kind == "progress":
                     done, total = event[1], max(1, event[2])
                     self.progress.configure(value=done / total)

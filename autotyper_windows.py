@@ -21,6 +21,7 @@ UI_FONT_BOLD = ("Segoe UI Semibold", 10)
 MONO_FONT = ("Consolas", 10)
 HINT_COLOR = "#5f6368"
 CLEAR_COLOR = "#ff00fe"  # painted pixels in this color are see-through in overlays
+JOIN_SPACES = False
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -249,6 +250,11 @@ def press(vk, *mods):
     """Press a key once with the given modifiers held."""
     _send([_vk_event(m) for m in mods] + [_vk_event(vk), _vk_event(vk, up=True)]
           + [_vk_event(m, up=True) for m in reversed(mods)])
+
+
+def split_text(text):
+    """The parts of a text to type one after the other: every character by itself."""
+    return text
 
 
 def type_char(ch, real_keys=False):
@@ -530,6 +536,10 @@ def restore(root):
 
 def show_overlays():
     """Nothing to do: overlays show even while the main window is minimized."""
+
+
+def close_overlay(win):
+    win.destroy()
 
 
 def make_see_through(win):
