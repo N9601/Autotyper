@@ -1,0 +1,35 @@
+name: Mac check
+
+on:
+  push:
+    branches: [main, mac-check]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]  # Apple silicon and Intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Type into Chrome with AutoTyper
+        run: python3 tests/mac_check.py
+        env:
+          CHECK_OUTPUT: ${{ runner.temp }}/check
+          PYTHONUNBUFFERED: "1"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: ${{ runner.temp }}/check/*.png
+          if-no-files-found: ignore
